@@ -1,4 +1,6 @@
 export const NOW_YEAR = 2026;
+export const TEXT_MIN = 30;
+export const TEXT_MAX = 240;
 
 export const CHAPTERS = [
   { id: "childhood", min: 0, max: 9, mine: "my childhood", theirs: "their childhood" },
@@ -59,21 +61,8 @@ export type MemorySlot =
   | { kind: "calendar"; decade: number }
   | { kind: "life"; chapter: LifeChapter };
 
-export function memorySlots(age: number, nowYear = NOW_YEAR): MemorySlot[] {
-  const decades: MemorySlot[] = decadeList(age, nowYear).map((decade) => ({
-    kind: "calendar",
-    decade,
-  }));
-  const chapters: MemorySlot[] = chaptersForAge(age).map((chapter) => ({ kind: "life", chapter }));
-  const slots: MemorySlot[] = [];
-  const count = Math.max(decades.length, chapters.length);
-  for (let index = 0; index < count; index += 1) {
-    const decade = decades[index];
-    const chapter = chapters[index];
-    if (decade) slots.push(decade);
-    if (chapter) slots.push(chapter);
-  }
-  return slots;
+export function memorySlots(age: number, _nowYear = NOW_YEAR): MemorySlot[] {
+  return chaptersForAge(age).map((chapter) => ({ kind: "life" as const, chapter }));
 }
 
 export function slotLabel(slot: MemorySlot, voice: "mine" | "theirs" = "mine"): string {

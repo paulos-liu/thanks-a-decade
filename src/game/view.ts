@@ -6,8 +6,9 @@ import {
   type LifeChapter,
   type MemorySlot,
 } from "./decades";
-import { choiceChapters, choiceDecades, currentEntry, type Entry, type Guess, type Room } from "./room";
-import { reason, scoreGuess, SPEED_WINDOW_MS, type Score } from "./score";
+import { choiceChapters, choiceDecades, currentEntry, currentTrivia, normalize, TALK_MS, type Entry, type Guess, type Room } from "./room";
+import { reason, scoreGuess, scoreTrivia, SPEED_WINDOW_MS, triviaReason, TRIVIA_SPEED_WINDOW_MS, type Score } from "./score";
+import { triviaDeck, triviaDoubled, type TriviaQuestion } from "./trivia";
 
 export type Viewer = { role: "host" } | { role: "audience" } | { role: "player"; playerId: string };
 
@@ -16,6 +17,7 @@ export type CardView = {
   text: string;
   kind: "calendar" | "life";
   yours: boolean;
+  double: boolean;
   authorId?: string;
   authorName?: string;
   decade?: number;
@@ -43,6 +45,20 @@ export type MemoryView = {
   photoUrl?: string;
 };
 
+export type TriviaView = {
+  id: string;
+  prompt: string;
+  choices: string[];
+  number: number;
+  count: number;
+  warmup: boolean;
+  more: boolean;
+  double: boolean;
+  revealed: boolean;
+  answer?: string;
+  hostLine?: string;
+};
+
 export type Snapshot = {
   code: string;
   phase: Room["phase"];
@@ -60,9 +76,11 @@ export type Snapshot = {
   card: CardView | null;
   cardNumber: number;
   cardCount: number;
+  trivia: TriviaView | null;
   guessersLocked: string[];
   youLocked: boolean;
   yourGuess?: Guess;
+  yourTriviaChoice?: number;
   decadeChoices: number[];
   chapterChoices: LifeChapter[];
   personChoices: { id: string; name: string }[];
@@ -72,6 +90,8 @@ export type Snapshot = {
   guessOpenedAt: number;
   serverNow: number;
   speedWindowMs: number;
+  talkEndsAt: number;
+  talkMs: number;
 };
 
 type OwnedEntry = {
@@ -82,11 +102,14 @@ type OwnedEntry = {
   photoUrl?: string;
 } & MemorySlot;
 
-export function viewFor(room: Room, viewer: Viewer, serverNow: number): Snapshot {
+export function viewFor(input: Room, viewer: Viewer, serverNow: number): Snapshot {
+  const room = normalize(input);
   const playerId = viewer.role === "player" ? viewer.playerId : null;
   const player = playerId ? room.players.find((item) => item.id === playerId) : undefined;
   const entry = room.phase === "guess" || room.phase === "reveal" ? currentEntry(room) : null;
   const revealed = entry ? room.revealedIds.includes(entry.id) || room.phase === "reveal" : false;
+  const question = currentTrivia(room);
+  const triviaLocks = question ? room.triviaGuesses.filter((guess) => guess.questionId === question.id) : [];
   return {
     code: room.code,
     phase: room.phase,
@@ -108,30 +131,78 @@ export function viewFor(room: Room, viewer: Viewer, serverNow: number): Snapshot
       connected: item.connected,
     })),
     entryCount: room.entries.length,
-    card: entry ? cardView(room, entry, player?.id ?? null, revealed) : null,
+    card: entry ? cardView(room, entry, player?.id ?? null, revealed, room.index === room.order.length - 1) : null,
     cardNumber: room.order.length === 0 ? 0 : room.index + 1,
     cardCount: room.order.length,
-    guessersLocked: entry ? room.guesses.filter((guess) => guess.entryId === entry.id).map((guess) => guess.playerId) : [],
-    youLocked: Boolean(player && entry && room.guesses.some((guess) => guess.playerId === player.id && guess.entryId === entry.id)),
+    trivia: question ? triviaView(room, question) : null,
+    guessersLocked: question
+      ? triviaLocks.map((guess) => guess.playerId)
+      : entry
+        ? room.guesses.filter((guess) => guess.entryId === entry.id).map((guess) => guess.playerId)
+        : [],
+    youLocked: question
+      ? Boolean(player && triviaLocks.some((guess) => guess.playerId === player.id))
+      : Boolean(player && entry && room.guesses.some((guess) => guess.playerId === player.id && guess.entryId === entry.id)),
     yourGuess: player && entry ? room.guesses.find((guess) => guess.playerId === player.id && guess.entryId === entry.id) : undefined,
+    yourTriviaChoice: player ? triviaLocks.find((guess) => guess.playerId === player.id)?.choice : undefined,
     decadeChoices: choiceDecades(room),
     chapterChoices: choiceChapters(room),
     personChoices: authors(room),
-    revealLines: room.phase === "reveal" && entry ? lines(room, entry) : [],
+    revealLines:
+      question && room.triviaRevealed ? triviaLines(room, question) : room.phase === "reveal" && entry ? lines(room, entry) : [],
     standings: standings(room),
     memories: room.phase === "finale" ? memories(room) : [],
     guessOpenedAt: room.guessOpenedAt,
     serverNow,
-    speedWindowMs: SPEED_WINDOW_MS,
+    speedWindowMs: room.phase === "trivia" ? TRIVIA_SPEED_WINDOW_MS : SPEED_WINDOW_MS,
+    talkEndsAt: room.phase === "reveal" ? room.talkEndsAt : 0,
+    talkMs: TALK_MS,
   };
 }
 
-function cardView(room: Room, entry: Entry, viewerId: string | null, revealed: boolean): CardView {
+function triviaView(room: Room, question: TriviaQuestion): TriviaView {
+  const deck = triviaDeck();
+  const warmupTotal = deck.filter((item) => item.tier === "warmup").length;
+  const warmup = question.tier === "warmup";
+  const view: TriviaView = {
+    id: question.id,
+    prompt: question.prompt,
+    choices: [...question.choices],
+    number: warmup ? room.triviaIndex + 1 : room.triviaIndex - warmupTotal + 1,
+    count: warmup ? warmupTotal : deck.length - warmupTotal,
+    warmup,
+    more: room.triviaIndex + 1 < deck.length,
+    double: triviaDoubled(room.triviaIndex),
+    revealed: room.triviaRevealed,
+  };
+  if (!room.triviaRevealed) return view;
+  view.answer = question.choices[question.correct];
+  view.hostLine = question.hostLine;
+  return view;
+}
+
+function triviaLines(room: Room, question: TriviaQuestion) {
+  return room.players.map((player) => {
+    const guess = room.triviaGuesses.find((item) => item.playerId === player.id && item.questionId === question.id);
+    if (!guess) return { playerId: player.id, name: player.name, text: "no guess", points: 0 };
+    const breakdown = scoreTrivia(guess.choice, question.correct, guess.elapsedMs);
+    const doubled = triviaDoubled(room.triviaIndex);
+    return {
+      playerId: player.id,
+      name: player.name,
+      text: doubled ? `${triviaReason(breakdown)} · 2×` : triviaReason(breakdown),
+      points: doubled ? breakdown.points * 2 : breakdown.points,
+    };
+  });
+}
+
+function cardView(room: Room, entry: Entry, viewerId: string | null, revealed: boolean, double: boolean): CardView {
   const card: CardView = {
     id: entry.id,
     text: entry.text,
     kind: entry.kind,
     yours: viewerId === entry.playerId,
+    double,
   };
   if (!revealed) return card;
   const author = room.players.find((player) => player.id === entry.playerId);
@@ -168,7 +239,13 @@ function lines(room: Room, entry: Entry) {
       const guess = room.guesses.find((item) => item.playerId === player.id && item.entryId === entry.id);
       if (!guess) return { playerId: player.id, name: player.name, text: "no guess", points: 0 };
       const breakdown = scoreGuess(guess, entry);
-      return { playerId: player.id, name: player.name, text: reason(breakdown), points: breakdown.points };
+      const doubled = room.index === room.order.length - 1;
+      return {
+        playerId: player.id,
+        name: player.name,
+        text: doubled ? `${reason(breakdown)} · 2×` : reason(breakdown),
+        points: doubled ? breakdown.points * 2 : breakdown.points,
+      };
     });
 }
 

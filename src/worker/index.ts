@@ -1,11 +1,13 @@
 import { DurableObject } from "cloudflare:workers";
 import { isChapter, type LifeChapter, type MemorySlot } from "../game/decades";
-import { apply, createRoom, type Action, type Room } from "../game/room";
+import { apply, createRoom, normalize, type Action, type Room } from "../game/room";
 import { viewFor } from "../game/view";
 
 type Att = { role: "host" | "player" | "audience"; playerId?: string };
 
 const ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ";
+// The finale still shows the pictures. Delete them after the table has had time to look, even if nobody presses Play again.
+const PHOTO_GRACE_MS = 2 * 60 * 60 * 1000;
 
 export class TableRoom extends DurableObject<Env> {
   private room: Room | null = null;
@@ -13,7 +15,32 @@ export class TableRoom extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
-      this.room = (await ctx.storage.get<Room>("room")) ?? null;
+      const stored = (await ctx.storage.get<Room>("room")) ?? null;
+      this.room = stored ? normalize(stored) : null;
+      if (!this.room || (await ctx.storage.getAlarm()) !== null) return;
+      if (this.room.phase === "reveal" && this.room.talkEndsAt > 0) {
+        await ctx.storage.setAlarm(Math.max(Date.now(), this.room.talkEndsAt));
+        return;
+      }
+      if (this.room.phase === "finale" && this.room.entries.some((entry) => entry.hasPhoto)) {
+        await ctx.storage.setAlarm(Date.now() + PHOTO_GRACE_MS);
+      }
+    });
+  }
+
+  async alarm(): Promise<void> {
+    if (!this.room) return;
+    if (this.room.phase === "reveal") {
+      const result = apply(this.room, { type: "next" }, Date.now());
+      if (result.ok) await this.persist(result.room);
+      return;
+    }
+    if (this.room.phase !== "finale") return;
+    await this.deleteRoomPhotos(this.room.code);
+    if (!this.room.entries.some((entry) => entry.hasPhoto)) return;
+    await this.persist({
+      ...this.room,
+      entries: this.room.entries.map((entry) => (entry.hasPhoto ? { ...entry, hasPhoto: false } : entry)),
     });
   }
 
@@ -21,6 +48,9 @@ export class TableRoom extends DurableObject<Env> {
     const url = new URL(request.url);
     if (request.headers.get("Upgrade") === "websocket") return this.openSocket();
     if (request.method === "POST" && url.pathname === "/create") return this.create(url);
+    if (request.method === "GET" && url.pathname === "/exists") {
+      return this.room ? Response.json({ code: this.room.code }) : new Response("No table", { status: 404 });
+    }
     const photo = url.pathname.match(/^\/photo\/([^/]+)$/);
     if (photo && (request.method === "PUT" || request.method === "POST")) return this.putPhoto(request, photo[1] ?? "");
     if (photo && request.method === "GET") return this.getPhoto(request, photo[1] ?? "");
@@ -56,6 +86,10 @@ export class TableRoom extends DurableObject<Env> {
       const action = hostAction(data.action);
       if (!action) {
         this.fail(ws, "That host control is not on this table.");
+        return;
+      }
+      if (action.type === "next" && this.room.phase !== "reveal") {
+        this.send(ws, { type: "state", view: viewFor(this.room, { role: "host" }, Date.now()) });
         return;
       }
       await this.commit(ws, apply(this.room, action, Date.now()), action.type === "again");
@@ -154,16 +188,44 @@ export class TableRoom extends DurableObject<Env> {
       this.fail(ws, result.error);
       return;
     }
-    if (wipePhotos && this.room) {
-      await Promise.all(this.room.entries.filter((entry) => entry.hasPhoto).map((entry) => this.env.PHOTOS.delete(this.photoKey(entry.id))));
-    }
+    if (wipePhotos && this.room) await this.deleteRoomPhotos(this.room.code);
     await this.persist(result.room);
   }
 
   private async persist(next: Room): Promise<void> {
+    const previous = this.room;
     await this.ctx.storage.put("room", next);
     this.room = next;
+    await this.syncAlarm(previous, next);
     this.broadcast();
+  }
+
+  private async syncAlarm(previous: Room | null, next: Room): Promise<void> {
+    const enteredFinale = previous?.phase !== "finale" && next.phase === "finale";
+    const leftFinale = previous?.phase === "finale" && next.phase !== "finale";
+    if (enteredFinale) {
+      if (next.entries.some((entry) => entry.hasPhoto)) await this.ctx.storage.setAlarm(Date.now() + PHOTO_GRACE_MS);
+      else await this.ctx.storage.deleteAlarm();
+      return;
+    }
+    if (leftFinale) {
+      await this.ctx.storage.deleteAlarm();
+      return;
+    }
+    if (next.phase === "reveal" && next.talkEndsAt > 0 && previous?.talkEndsAt !== next.talkEndsAt) {
+      await this.ctx.storage.setAlarm(next.talkEndsAt);
+      return;
+    }
+    if (previous?.phase === "reveal" && next.phase !== "reveal") await this.ctx.storage.deleteAlarm();
+  }
+
+  private async deleteRoomPhotos(code: string): Promise<void> {
+    let cursor: string | undefined;
+    do {
+      const listed = await this.env.PHOTOS.list({ prefix: `${code}/`, cursor });
+      await Promise.all(listed.objects.map((object) => this.env.PHOTOS.delete(object.key)));
+      cursor = listed.truncated ? listed.cursor : undefined;
+    } while (cursor);
   }
 
   private broadcast(): void {
@@ -208,7 +270,7 @@ export class TableRoom extends DurableObject<Env> {
     const object = await this.env.PHOTOS.get(this.photoKey(entryId));
     if (!object) return new Response("No photo", { status: 404 });
     return new Response(object.body, {
-      headers: { "content-type": "image/jpeg", "cache-control": "private, max-age=3600" },
+      headers: { "content-type": "image/jpeg", "cache-control": "private, no-store" },
     });
   }
 
@@ -233,6 +295,10 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/api/rooms" && request.method === "POST") return openTable(env);
+    const room = url.pathname.match(/^\/api\/rooms\/([A-Z]{4})$/);
+    if (room?.[1] && request.method === "GET") {
+      return env.ROOM.getByName(room[1]).fetch(new Request("https://room/exists"));
+    }
     const socket = url.pathname.match(/^\/api\/rooms\/([A-Z]{4})\/ws$/);
     if (socket?.[1] && request.headers.get("Upgrade") === "websocket") {
       return env.ROOM.getByName(socket[1]).fetch(request);
@@ -264,7 +330,17 @@ async function openTable(env: Env): Promise<Response> {
 }
 
 function hostAction(action: unknown): Action | null {
-  if (action === "start_writing" || action === "start_deck" || action === "close_guess" || action === "next" || action === "end" || action === "again") {
+  if (
+    action === "start_trivia" ||
+    action === "start_writing" ||
+    action === "reveal_trivia" ||
+    action === "next_trivia" ||
+    action === "start_deck" ||
+    action === "close_guess" ||
+    action === "next" ||
+    action === "end" ||
+    action === "again"
+  ) {
     return { type: action };
   }
   return null;
@@ -279,10 +355,13 @@ function playerAction(data: Record<string, unknown>, playerId: string): Action |
     if (!slot) return null;
     return { type: "entry", playerId, entryId: data.entryId, text: data.text, ...slot };
   }
-  if (data.type === "lock" && typeof data.personId === "string") {
+  if (data.type === "trivia_lock" && typeof data.choice === "number" && typeof data.questionId === "string") {
+    return { type: "trivia_lock", playerId, choice: data.choice, questionId: data.questionId };
+  }
+  if (data.type === "lock" && typeof data.personId === "string" && typeof data.entryId === "string") {
     const slot = readSlot(data);
     if (!slot) return null;
-    return { type: "lock", playerId, personId: data.personId, ...slot };
+    return { type: "lock", playerId, personId: data.personId, entryId: data.entryId, ...slot };
   }
   return null;
 }

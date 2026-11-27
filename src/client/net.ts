@@ -9,7 +9,13 @@ export function useRoom(code: string, role: "host" | "player") {
 
   const send = useCallback((message: unknown) => {
     const ws = socket.current;
-    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message));
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+    try {
+      ws.send(JSON.stringify(message));
+      return true;
+    } catch {
+      return false;
+    }
   }, []);
 
   useEffect(() => {
@@ -36,7 +42,13 @@ export function useRoom(code: string, role: "host" | "player") {
           if (message.view.you?.token) localStorage.setItem(`thanks-player:${code}`, message.view.you.token);
           setError(null);
         }
-        if (message.type === "error" && message.message) setError(message.message);
+        if (message.type === "error" && message.message) {
+          setError(message.message);
+          if (message.message === "This table does not exist.") {
+            stopped = true;
+            ws.close();
+          }
+        }
       };
       ws.onclose = () => {
         setOpen(false);
@@ -52,6 +64,11 @@ export function useRoom(code: string, role: "host" | "player") {
   }, [code, role]);
 
   return { view, error, open, send, dismiss: () => setError(null) };
+}
+
+export async function tableExists(code: string): Promise<boolean> {
+  const response = await fetch(`/api/rooms/${code}`);
+  return response.ok;
 }
 
 export function go(path: string) {

@@ -1,18 +1,53 @@
-import { useEffect, useState } from "react";
-import { chapterLabel, decadeLabel, sameSlot, slotLabel, type MemorySlot } from "../game/decades";
+import { useEffect, useRef, useState } from "react";
+import { chapterLabel, cleanText, containsYear, decadeLabel, sameSlot, slotLabel, TEXT_MAX, TEXT_MIN, type MemorySlot } from "../game/decades";
 import { compactPhoto } from "./photo";
-import { useRoom } from "./net";
-import { ErrorNote, SpeedMeter } from "./ui";
+import { go, tableExists, useRoom } from "./net";
+import { BookletButton, ErrorNote, SpeedMeter, TalkRing } from "./ui";
 
 export function Phone({ code }: { code: string }) {
   const { view, error, open, send, dismiss } = useRoom(code, "player");
   const [name, setName] = useState("");
   const [age, setAge] = useState("");
+  const [table, setTable] = useState<"checking" | "yes" | "no">("checking");
+  const screenKey = [view?.phase, view?.trivia?.id, view?.trivia?.revealed, view?.card?.id].join(":");
+  useEffect(() => {
+    window.scrollTo(0, 0);
+  }, [screenKey]);
+  useEffect(() => {
+    if (view?.phase && view.phase !== "writing") localStorage.removeItem(`thanks-drafts:${code}`);
+  }, [code, view?.phase]);
+  useEffect(() => {
+    let cancel = false;
+    void tableExists(code).then((ok) => {
+      if (!cancel) setTable(ok ? "yes" : "no");
+    });
+    return () => {
+      cancel = true;
+    };
+  }, [code]);
+  if (table === "no" || error === "This table does not exist.") {
+    return (
+      <main className="phone">
+        <h1>No table</h1>
+        <p className="lede">Check the code.</p>
+        <button type="button" className="primary" onClick={() => go("/join")}>
+          Try another
+        </button>
+      </main>
+    );
+  }
+  if (table === "checking") {
+    return (
+      <main className="phone">
+        <p className="lede">Checking…</p>
+      </main>
+    );
+  }
   if (!view?.you) {
     return (
       <main className="phone">
         <p className="eyebrow">Code {code}</p>
-        <h1>Pull up a chair</h1>
+        <h1>Join</h1>
         <form
           onSubmit={(event) => {
             event.preventDefault();
@@ -39,8 +74,9 @@ export function Phone({ code }: { code: string }) {
   return (
     <main className="phone">
       <p className="eyebrow">{view.you.name}</p>
-      {view.phase === "lobby" ? <Waiting note="The host will open the writing in a moment." /> : null}
-      {view.phase === "writing" ? <Writer code={code} view={view} send={send} /> : null}
+      {view.phase === "lobby" ? <Waiting note="Waiting for the host." /> : null}
+      {view.phase === "trivia" ? <TriviaRound view={view} send={send} /> : null}
+      {view.phase === "writing" ? <Writer code={code} view={view} send={send} open={open} /> : null}
       {view.phase === "guess" || view.phase === "reveal" ? <Round view={view} send={send} /> : null}
       {view.phase === "finale" ? <PhoneFinale view={view} /> : null}
       <ErrorNote message={error} onClose={dismiss} />
@@ -57,82 +93,256 @@ function Waiting({ note }: { note: string }) {
   );
 }
 
+function loadDrafts(code: string, entries: ({ text: string } & MemorySlot)[]) {
+  const next: Record<string, string> = {};
+  for (const entry of entries) next[slotKey(entry)] = entry.text;
+  try {
+    const raw = localStorage.getItem(`thanks-drafts:${code}`);
+    const saved = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+    for (const [key, text] of Object.entries(saved)) {
+      if (typeof text === "string" && text.trim().length > 0) next[key] = text;
+    }
+  } catch {
+    // Private mode can block storage. The server copy still comes back.
+  }
+  return next;
+}
+
 function Writer({
   code,
   view,
   send,
+  open,
 }: {
   code: string;
   view: NonNullable<ReturnType<typeof useRoom>["view"]>;
-  send: (message: unknown) => void;
+  send: (message: unknown) => boolean;
+  open: boolean;
 }) {
   const you = view.you;
-  if (!you) return null;
-  const missing = you.slots.filter((slot) => !you.entries.some((entry) => sameSlot(entry, slot)));
+  const slots = you?.slots ?? [];
+  const entries = you?.entries ?? [];
+  const [drafts, setDrafts] = useState<Record<string, string>>(() => loadDrafts(code, entries));
+  const [photos, setPhotos] = useState<Record<string, { blob: Blob; url: string }>>({});
+  const [cleared, setCleared] = useState<Record<string, boolean>>({});
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
-  const [text, setText] = useState("");
-  const [photo, setPhoto] = useState<{ blob: Blob; url: string } | null>(null);
-  const [cleared, setCleared] = useState(false);
-  const [confirming, setConfirming] = useState(false);
-  const [photoError, setPhotoError] = useState<string | null>(null);
+  const [page, setPage] = useState<"list" | "edit">("list");
   const [photoBusy, setPhotoBusy] = useState(false);
-  const selected = you.slots.find((slot) => slotKey(slot) === selectedKey) ?? missing[0] ?? you.slots[0] ?? null;
-  const existing = selected ? you.entries.find((entry) => sameSlot(entry, selected)) : undefined;
+  const [note, setNote] = useState<string | null>(null);
+  const [photoError, setPhotoError] = useState<string | null>(null);
+  const [confirming, setConfirming] = useState(false);
+  const draftsRef = useRef(drafts);
+  const photosRef = useRef(photos);
+  const clearedRef = useRef(cleared);
+  const entriesRef = useRef(entries);
+  const youRef = useRef(you);
+  const photoBusyRef = useRef(photoBusy);
+  const slotsRef = useRef(slots);
+  const ids = useRef<Record<string, string>>({});
+  const sent = useRef<Record<string, string>>({});
+  const uploads = useRef<Set<string>>(new Set());
+  draftsRef.current = drafts;
+  photosRef.current = photos;
+  clearedRef.current = cleared;
+  entriesRef.current = entries;
+  youRef.current = you;
+  photoBusyRef.current = photoBusy;
+  slotsRef.current = slots;
 
   useEffect(() => {
-    setText(existing?.text ?? "");
-    setCleared(false);
-    setPhoto((current) => {
-      if (current) URL.revokeObjectURL(current.url);
-      return null;
+    setDrafts((current) => {
+      let changed = false;
+      const next = { ...current };
+      for (const entry of entries) {
+        const key = slotKey(entry);
+        if (next[key] === undefined) {
+          next[key] = entry.text;
+          changed = true;
+        }
+      }
+      return changed ? next : current;
     });
-  }, [existing?.id, selected ? slotKey(selected) : ""]);
+  }, [entries]);
 
-  const label = selected ? slotLabel(selected, "mine") : "a memory";
-  const prompt = selected
-    ? `What from ${label} are you thankful for, or what do you still tell? Leave out your name and the year.`
-    : "Add a memory.";
+  useEffect(() => {
+    setCleared((current) => {
+      let changed = false;
+      const next = { ...current };
+      for (const entry of entries) {
+        const key = slotKey(entry);
+        if (next[key] && !entry.hasPhoto) {
+          next[key] = false;
+          changed = true;
+        }
+      }
+      return changed ? next : current;
+    });
+  }, [entries]);
 
-  async function save() {
-    if (!selected) return;
-    const entryId = existing?.id ?? crypto.randomUUID();
-    send({ type: "entry", entryId, text, kind: selected.kind, decade: decadeOf(selected), chapter: chapterOf(selected) });
-    const token = localStorage.getItem(`thanks-player:${code}`) ?? you?.token ?? "";
-    if (photo) {
-      const landed = await uploadPhoto(code, entryId, photo.blob, token);
-      if (!landed) setPhotoError("The photo didn't land. Save the memory again.");
+  useEffect(() => {
+    return () => {
+      for (const item of Object.values(photosRef.current)) URL.revokeObjectURL(item.url);
+    };
+  }, []);
+
+  function persist(slot: MemorySlot) {
+    if (photoBusyRef.current) return;
+    const key = slotKey(slot);
+    const text = cleanText(draftsRef.current[key] ?? "");
+    if (text.length < TEXT_MIN || text.length > TEXT_MAX) return;
+    if (containsYear(text)) {
+      setNote("Take the year out.");
+      return;
     }
-    if (cleared && existing?.hasPhoto) send({ type: "clear_photo", entryId });
-    setPhoto((current) => {
-      if (current) URL.revokeObjectURL(current.url);
-      return null;
+    const photo = photosRef.current[key];
+    const didClear = Boolean(clearedRef.current[key]);
+    const found = entriesRef.current.find((entry) => sameSlot(entry, slot));
+    const entryId = found?.id ?? ids.current[key] ?? crypto.randomUUID();
+    ids.current[key] = entryId;
+    const signature = `${text}|${photo ? photo.url : ""}|${didClear ? "c" : ""}`;
+    const textSynced = found?.text === text;
+    const photoSettled = !photo && !(didClear && found?.hasPhoto);
+    if (sent.current[key] === signature && textSynced && (photoSettled || uploads.current.has(key))) return;
+    if (!textSynced) {
+      const posted = send({ type: "entry", entryId, text, kind: slot.kind, chapter: chapterOf(slot), decade: decadeOf(slot) });
+      if (!posted) return;
+    }
+    if (didClear && found?.hasPhoto) {
+      if (!send({ type: "clear_photo", entryId })) return;
+    }
+    sent.current[key] = signature;
+    setNote(null);
+    if (!photo || found?.hasPhoto || uploads.current.has(key)) return;
+    uploads.current.add(key);
+    const token = youRef.current?.token ?? "";
+    void uploadPhoto(code, entryId, photo.blob, token).then((landed) => {
+      uploads.current.delete(key);
+      if (photosRef.current[key] !== photo) return;
+      if (!landed) {
+        sent.current[key] = "";
+        setPhotoError("Photo didn't send.");
+        return;
+      }
+      setPhotoError(null);
+      setPhotos((current) => {
+        const next = { ...current };
+        const item = next[key];
+        if (item) URL.revokeObjectURL(item.url);
+        delete next[key];
+        return next;
+      });
+      setCleared((current) => ({ ...current, [key]: false }));
+      sent.current[key] = `${text}||`;
     });
   }
 
-  return (
-    <section>
-      <h1>Fill the decades you can</h1>
-      <p className="lede">Each memory is one question: a calendar decade, or a chapter of your life. Skip any you want.</p>
-      <SlotRow title="Decades" slots={you.slots.filter((slot) => slot.kind === "calendar")} entries={you.entries} selected={selected} onPick={(slot) => setSelectedKey(slotKey(slot))} />
-      <SlotRow title="Chapters" slots={you.slots.filter((slot) => slot.kind === "life")} entries={you.entries} selected={selected} onPick={(slot) => setSelectedKey(slotKey(slot))} />
-      {selected ? (
-        <form
-          onSubmit={(event) => {
-            event.preventDefault();
-            void save();
-          }}
-        >
-          <label>
-            {prompt}
-            <textarea value={text} onChange={(event) => setText(event.target.value)} rows={5} maxLength={240} />
-          </label>
-          <p className="count">{text.trim().length}/240</p>
+  const persistRef = useRef(persist);
+  persistRef.current = persist;
+
+  useEffect(() => {
+    const kept: Record<string, string> = {};
+    for (const [key, text] of Object.entries(drafts)) {
+      if (text.trim().length > 0) kept[key] = text;
+    }
+    try {
+      localStorage.setItem(`thanks-drafts:${code}`, JSON.stringify(kept));
+    } catch {
+      // The server copy is the one the table keeps.
+    }
+  }, [code, drafts]);
+
+  useEffect(() => {
+    const handle = window.setTimeout(() => {
+      for (const slot of slotsRef.current) persistRef.current(slot);
+    }, 450);
+    return () => window.clearTimeout(handle);
+  }, [drafts, photos, cleared, photoBusy, entries, open]);
+
+  const selected = slots.find((slot) => slotKey(slot) === selectedKey) ?? null;
+  const key = selected ? slotKey(selected) : "";
+  const draft = drafts[key] ?? "";
+  const cleaned = cleanText(draft);
+  const existing = selected ? entries.find((entry) => sameSlot(entry, selected)) : undefined;
+  const photo = photos[key];
+  const didClear = Boolean(cleared[key]);
+
+  if (!you || slots.length === 0) return null;
+
+  function filled(slot: MemorySlot) {
+    if (entries.some((entry) => sameSlot(entry, slot))) return true;
+    const local = cleanText(drafts[slotKey(slot)] ?? "");
+    return local.length >= TEXT_MIN && local.length <= TEXT_MAX && !containsYear(local);
+  }
+
+  function onTable(slot: MemorySlot) {
+    const entry = entries.find((item) => sameSlot(item, slot));
+    if (!entry) return false;
+    const local = drafts[slotKey(slot)];
+    if (local === undefined) return true;
+    return cleanText(local) === entry.text;
+  }
+
+  function textFor(slot: MemorySlot) {
+    const local = drafts[slotKey(slot)];
+    if (local !== undefined && local.trim().length > 0) return cleanText(local);
+    return entries.find((entry) => sameSlot(entry, slot))?.text ?? "";
+  }
+
+  const missing = slots.filter((slot) => !filled(slot));
+  const length = cleaned.length;
+
+  function flush() {
+    for (const slot of slots) persist(slot);
+  }
+
+  function openChapter(slot: MemorySlot) {
+    flush();
+    setSelectedKey(slotKey(slot));
+    setPage("edit");
+    setNote(null);
+    setPhotoError(null);
+  }
+
+  function closeEditor() {
+    flush();
+    setPage("list");
+  }
+
+  function finish() {
+    flush();
+    send({ type: "ready" });
+    setConfirming(false);
+  }
+
+  if (page === "edit" && selected) {
+    const prompt = `What from ${slotLabel(selected, "mine")} are you thankful for?`;
+    return (
+      <section className="editor-page">
+        <h1 className="question">{prompt}</h1>
+        <div className="editor">
+          <textarea
+            aria-label={prompt}
+            value={draft}
+            autoFocus
+            onChange={(event) => {
+              const value = event.target.value;
+              const next = { ...draftsRef.current, [key]: value };
+              draftsRef.current = next;
+              setDrafts(next);
+              if (!containsYear(cleanText(value))) setNote(null);
+            }}
+            rows={10}
+            maxLength={TEXT_MAX}
+          />
+          <p className="count">
+            {length}/{TEXT_MAX}
+            {length > 0 && length < TEXT_MIN ? " · Need 30." : ""}
+          </p>
           <label className="file">
-            Add a photo
+            <span>{photo || (existing?.hasPhoto && !didClear) ? "Replace photo" : "Upload a photo"}</span>
             <input
               type="file"
               accept="image/*"
-              capture="environment"
               onChange={(event) => {
                 const file = event.target.files?.[0];
                 event.target.value = "";
@@ -141,10 +351,13 @@ function Writer({
                 void compactPhoto(file)
                   .then((blob) => {
                     setPhotoError(null);
-                    setCleared(false);
-                    setPhoto((current) => {
-                      if (current) URL.revokeObjectURL(current.url);
-                      return { blob, url: URL.createObjectURL(blob) };
+                    setCleared((current) => ({ ...current, [key]: false }));
+                    setPhotos((current) => {
+                      const next = { ...current };
+                      const previous = next[key];
+                      if (previous) URL.revokeObjectURL(previous.url);
+                      next[key] = { blob, url: URL.createObjectURL(blob) };
+                      return next;
                     });
                   })
                   .catch(() => setPhotoError("This photo couldn't be read. Try another, or skip the photo."))
@@ -153,55 +366,94 @@ function Writer({
             />
           </label>
           {photo ? <img className="preview" src={photo.url} alt="Your photo, before it goes on the table" /> : null}
-          {!photo && existing?.photoUrl && !cleared ? <img className="preview" src={existing.photoUrl} alt="" /> : null}
-          {photo || (existing?.hasPhoto && !cleared) ? (
+          {!photo && existing?.photoUrl && !didClear ? <img className="preview" src={existing.photoUrl} alt="" /> : null}
+          {photo || (existing?.hasPhoto && !didClear) ? (
             <button
               type="button"
               className="texty"
               onClick={() => {
-                setCleared(true);
-                setPhoto((current) => {
-                  if (current) URL.revokeObjectURL(current.url);
-                  return null;
+                setCleared((current) => ({ ...current, [key]: true }));
+                setPhotos((current) => {
+                  const next = { ...current };
+                  const previous = next[key];
+                  if (previous) URL.revokeObjectURL(previous.url);
+                  delete next[key];
+                  return next;
                 });
               }}
             >
-              Remove the photo
+              Remove photo
             </button>
           ) : null}
-          {photoError ? <p className="error">{photoError}</p> : null}
-          <button className="primary" type="submit" disabled={photoBusy}>
-            {photoBusy ? "Preparing the photo…" : `Save ${label}`}
-          </button>
-        </form>
-      ) : null}
+          {photoBusy ? <p className="fine">Preparing the photo…</p> : null}
+        </div>
+        {note ? <p className="error">{note}</p> : null}
+        {photoError ? <p className="error">{photoError}</p> : null}
+        <button type="button" className="primary" onClick={closeEditor}>
+          Done
+        </button>
+      </section>
+    );
+  }
+
+  return (
+    <section>
+      <h1>Chapters</h1>
+      <p className="lede">One memory each. Skip any.</p>
+      <div className="chips">
+        {slots.map((slot) => {
+          const saved = onTable(slot);
+          const label = slotLabel(slot, "mine");
+          return (
+            <button key={slotKey(slot)} type="button" className={saved ? "chip filled" : "chip"} onClick={() => openChapter(slot)}>
+              {label}
+              {saved ? <span className="tick"> saved</span> : null}
+            </button>
+          );
+        })}
+      </div>
+      {slots.map((slot) => {
+        const text = textFor(slot);
+        if (!text) return null;
+        const label = slotLabel(slot, "mine");
+        const entry = entries.find((item) => sameSlot(item, slot));
+        const localPhoto = photos[slotKey(slot)];
+        const showServerPhoto = entry?.photoUrl && !cleared[slotKey(slot)];
+        return (
+          <div className="written" key={slotKey(slot)}>
+            <h2>{label}</h2>
+            <p className="excerpt">{text}</p>
+            {localPhoto ? <img src={localPhoto.url} alt="" /> : null}
+            {!localPhoto && showServerPhoto ? <img src={entry.photoUrl} alt="" /> : null}
+            {!onTable(slot) && filled(slot) ? <p className="fine">Saving…</p> : null}
+            <button type="button" className="secondary" onClick={() => openChapter(slot)}>
+              Edit what you wrote
+            </button>
+          </div>
+        );
+      })}
+      {note ? <p className="error">{note}</p> : null}
+      {photoError ? <p className="error">{photoError}</p> : null}
       {confirming ? (
         <div className="confirm">
-          <p>{missing.length === 0 ? "Every slot you lived has a memory." : `Still open: ${missing.map((slot) => slotLabel(slot, "mine")).join(", ")}. Add one, or play with what you have.`}</p>
+          <p>{missing.length === 0 ? "Every chapter has a memory." : `Still open: ${missing.map((slot) => slotLabel(slot, "mine")).join(", ")}.`}</p>
           <button
             type="button"
             className="primary"
             onClick={() => {
               const next = missing[0];
-              if (next) setSelectedKey(slotKey(next));
+              if (next) openChapter(next);
               setConfirming(false);
             }}
           >
             {missing[0] ? `Add ${slotLabel(missing[0], "mine")}` : "Keep writing"}
           </button>
-          <button
-            type="button"
-            className="secondary"
-            onClick={() => {
-              send({ type: "ready" });
-              setConfirming(false);
-            }}
-          >
-            {you.entries.length === 0 ? "Join the guessing anyway" : "Play with what I have"}
+          <button type="button" className="secondary" onClick={finish}>
+            Go on
           </button>
         </div>
       ) : (
-        <button type="button" className="secondary" onClick={() => (missing.length === 0 ? send({ type: "ready" }) : setConfirming(true))}>
+        <button type="button" className="secondary" onClick={() => (missing.length === 0 ? finish() : setConfirming(true))}>
           I'm done writing
         </button>
       )}
@@ -209,36 +461,78 @@ function Writer({
   );
 }
 
-function SlotRow({
-  title,
-  slots,
-  entries,
-  selected,
-  onPick,
+function TriviaRound({
+  view,
+  send,
 }: {
-  title: string;
-  slots: MemorySlot[];
-  entries: { kind: "calendar" | "life"; decade?: number; chapter?: string }[];
-  selected: MemorySlot | null;
-  onPick: (slot: MemorySlot) => void;
+  view: NonNullable<ReturnType<typeof useRoom>["view"]>;
+  send: (message: unknown) => void;
 }) {
-  if (slots.length === 0) return null;
+  const trivia = view.trivia;
+  const [questionId, setQuestionId] = useState(trivia?.id ?? "");
+  const [choice, setChoice] = useState<number | null>(view.yourTriviaChoice ?? null);
+  const [held, setHeld] = useState(Boolean(view.youLocked));
+  if (trivia && questionId !== trivia.id) {
+    setQuestionId(trivia.id);
+    setChoice(view.yourTriviaChoice ?? null);
+    setHeld(Boolean(view.youLocked));
+  }
+  if (!trivia) return <Waiting note="Next question is coming." />;
+  const label = trivia.warmup ? `Warm-up ${trivia.number} of ${trivia.count}` : `Extra ${trivia.number} of ${trivia.count}`;
+  if (trivia.revealed) {
+    const mine = view.revealLines.find((line) => line.playerId === view.you?.id);
+    return (
+      <section>
+        <p className="eyebrow">
+          {label}
+          {trivia.double ? <span className="double">2×</span> : null}
+        </p>
+        <h1 className="question">{trivia.answer}</h1>
+        <p className="lede">{trivia.hostLine}</p>
+        <p className="lede">{mine && mine.text !== "no guess" ? `You scored ${mine.points}.` : "No answer locked in."}</p>
+      </section>
+    );
+  }
+  const locked = view.youLocked || held;
   return (
-    <div className="slot-row">
-      <h2>{title}</h2>
-      <div className="chips">
-        {slots.map((slot) => {
-          const filled = entries.some((entry) => sameSlot(entry as MemorySlot, slot));
-          const on = selected ? sameSlot(selected, slot) : false;
-          return (
-            <button key={slotKey(slot)} type="button" className={on ? "chip on" : filled ? "chip filled" : "chip"} onClick={() => onPick(slot)} aria-pressed={on}>
-              {slot.kind === "calendar" ? decadeLabel(slot.decade) : chapterLabel(slot.chapter, "mine")}
-              {filled ? <span className="tick"> saved</span> : null}
-            </button>
-          );
-        })}
+    <section>
+      <p className="eyebrow">
+        {label}
+        {trivia.double ? <span className="double">2×</span> : null}
+      </p>
+      <h1 className="question">{trivia.prompt}</h1>
+      <SpeedMeter openedAt={view.guessOpenedAt} serverNow={view.serverNow} windowMs={view.speedWindowMs} hint="trivia" />
+      <div className="choice-stack">
+        {trivia.choices.map((text, index) => (
+          <button
+            key={text}
+            type="button"
+            className={choice === index ? "on" : ""}
+            disabled={locked}
+            onClick={() => setChoice(index)}
+            aria-pressed={choice === index}
+          >
+            {text}
+          </button>
+        ))}
       </div>
-    </div>
+      {locked ? (
+        <p className="lede">Locked.</p>
+      ) : (
+        <button
+          type="button"
+          className="primary"
+          disabled={choice === null}
+          onClick={() => {
+            if (choice === null) return;
+            setHeld(true);
+            send({ type: "trivia_lock", questionId: trivia.id, choice });
+          }}
+        >
+          Lock
+        </button>
+      )}
+    </section>
   );
 }
 
@@ -250,15 +544,19 @@ function Round({
   send: (message: unknown) => void;
 }) {
   const card = view.card;
-  const [personId, setPersonId] = useState<string | null>(null);
-  const [decade, setDecade] = useState<number | null>(null);
-  const [chapter, setChapter] = useState<string | null>(null);
-  useEffect(() => {
+  const [cardId, setCardId] = useState(card?.id ?? "");
+  const [personId, setPersonId] = useState<string | null>(view.yourGuess?.personId ?? null);
+  const [decade, setDecade] = useState<number | null>(view.yourGuess && view.yourGuess.kind === "calendar" ? view.yourGuess.decade : null);
+  const [chapter, setChapter] = useState<string | null>(view.yourGuess && view.yourGuess.kind === "life" ? view.yourGuess.chapter : null);
+  const [held, setHeld] = useState(Boolean(view.youLocked));
+  if (card && cardId !== card.id) {
+    setCardId(card.id);
     setPersonId(view.yourGuess?.personId ?? null);
     setDecade(view.yourGuess && view.yourGuess.kind === "calendar" ? view.yourGuess.decade : null);
     setChapter(view.yourGuess && view.yourGuess.kind === "life" ? view.yourGuess.chapter : null);
-  }, [card?.id, view.yourGuess]);
-  if (!card) return <Waiting note="The next memory is on its way." />;
+    setHeld(Boolean(view.youLocked));
+  }
+  if (!card) return <Waiting note="Next memory is coming." />;
   if (view.phase === "reveal") {
     return (
       <section>
@@ -269,7 +567,11 @@ function Round({
           <p className="stamp">{card.decadeLabel ?? card.chapterLabel}</p>
           <p className="by">{card.authorName}</p>
         </article>
-        {card.yours ? <p className="lede">Tell it the way you remember it.</p> : <p className="lede">The host will bring the next memory up.</p>}
+        {view.talkEndsAt > 0 ? (
+          <TalkRing endsAt={view.talkEndsAt} serverNow={view.serverNow} durationMs={view.talkMs} />
+        ) : card.yours ? (
+          <p className="lede">Tell it.</p>
+        ) : null}
       </section>
     );
   }
@@ -280,14 +582,18 @@ function Round({
         <article className="memory">
           <p>{card.text}</p>
         </article>
-        <p className="lede">Sit this guess out. You'll tell it when it turns over.</p>
+        <p className="lede">Sit this one out.</p>
       </section>
     );
   }
+  const locked = view.youLocked || held;
   const ready = Boolean(personId && (card.kind === "calendar" ? decade !== null : chapter));
   return (
     <section>
-      <p className="eyebrow">{card.kind === "calendar" ? "When in the world?" : "When in their life?"}</p>
+      <p className="eyebrow">
+        {card.kind === "calendar" ? "Decade" : "Chapter"}
+        {card.double ? <span className="double">2×</span> : null}
+      </p>
       <article className="memory">
         <p>{card.text}</p>
       </article>
@@ -295,7 +601,14 @@ function Round({
       <h2>Who?</h2>
       <div className="chips">
         {view.personChoices.map((person) => (
-          <button key={person.id} type="button" className={personId === person.id ? "chip on" : "chip"} onClick={() => setPersonId(person.id)} aria-pressed={personId === person.id}>
+          <button
+            key={person.id}
+            type="button"
+            className={personId === person.id ? "chip on" : "chip"}
+            disabled={locked}
+            onClick={() => setPersonId(person.id)}
+            aria-pressed={personId === person.id}
+          >
             {person.name}
           </button>
         ))}
@@ -304,46 +617,54 @@ function Round({
       <div className="chips">
         {card.kind === "calendar"
           ? view.decadeChoices.map((item) => (
-              <button key={item} type="button" className={decade === item ? "chip on" : "chip"} onClick={() => setDecade(item)} aria-pressed={decade === item}>
+              <button key={item} type="button" className={decade === item ? "chip on" : "chip"} disabled={locked} onClick={() => setDecade(item)} aria-pressed={decade === item}>
                 {decadeLabel(item)}
               </button>
             ))
           : view.chapterChoices.map((item) => (
-              <button key={item} type="button" className={chapter === item ? "chip on" : "chip"} onClick={() => setChapter(item)} aria-pressed={chapter === item}>
+              <button key={item} type="button" className={chapter === item ? "chip on" : "chip"} disabled={locked} onClick={() => setChapter(item)} aria-pressed={chapter === item}>
                 {chapterLabel(item, "theirs")}
               </button>
             ))}
       </div>
-      <button
-        type="button"
-        className="primary"
-        disabled={!ready}
-        onClick={() => {
-          if (!personId) return;
-          if (card.kind === "calendar" && decade !== null) send({ type: "lock", personId, kind: "calendar", decade });
-          if (card.kind === "life" && chapter) send({ type: "lock", personId, kind: "life", chapter });
-        }}
-      >
-        {view.youLocked ? "Update my guess" : "Lock in my guess"}
-      </button>
+      {locked ? (
+        <p className="lede">Locked.</p>
+      ) : (
+        <button
+          type="button"
+          className="primary"
+          disabled={!ready}
+          onClick={() => {
+            if (!personId) return;
+            setHeld(true);
+            if (card.kind === "calendar" && decade !== null) send({ type: "lock", personId, entryId: card.id, kind: "calendar", decade });
+            if (card.kind === "life" && chapter) send({ type: "lock", personId, entryId: card.id, kind: "life", chapter });
+          }}
+        >
+          Lock
+        </button>
+      )}
     </section>
   );
 }
 
 function PhoneFinale({ view }: { view: NonNullable<ReturnType<typeof useRoom>["view"]> }) {
   const mine = view.standings.find((row) => row.playerId === view.you?.id);
-  const winner = view.standings[0];
+  const top = view.standings.filter((row) => row.place === 1 && row.points > 0);
   return (
     <section>
       <p className="eyebrow">The table</p>
-      <h1>{winner && winner.points > 0 ? winner.name : "The stories were the point"}</h1>
+      <h1>{top.length > 0 ? top.map((row) => row.name).join(" and ") : "The stories were the point"}</h1>
       {mine ? <p className="lede">You finished with {mine.points}.</p> : null}
+      <BookletButton view={view} />
       <ol className="places">
         {view.memories.map((memory) => (
           <li key={memory.id}>
             <strong>{memory.authorName}</strong>
             <span>{memory.label}</span>
+            {memory.photoUrl ? <img src={memory.photoUrl} alt="" /> : null}
             <p>{memory.text}</p>
+            {memory.told ? null : <p className="untold">Still to tell</p>}
           </li>
         ))}
       </ol>
@@ -375,4 +696,3 @@ async function uploadPhoto(code: string, entryId: string, blob: Blob, token: str
   }
   return false;
 }
-

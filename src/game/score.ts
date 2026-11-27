@@ -2,6 +2,9 @@ import { chapterIndex, type LifeChapter } from "./decades";
 
 export const SPEED_WINDOW_MS = 30_000;
 export const SPEED_SLICE = 250;
+export const TRIVIA_BASE = 300;
+export const TRIVIA_SPEED = 200;
+export const TRIVIA_SPEED_WINDOW_MS = 20_000;
 
 export type Score = {
   points: number;
@@ -74,4 +77,26 @@ export function addScore(score: Score, breakdown: Breakdown): Score {
     exactAnswers: score.exactAnswers + (breakdown.exact ? 1 : 0),
     correctPeople: score.correctPeople + (breakdown.correctPerson ? 1 : 0),
   };
+}
+
+export type TriviaBreakdown = {
+  points: number;
+  speed: number;
+  correct: boolean;
+};
+
+export function scoreTrivia(choice: number, correct: number, elapsedMs: number): TriviaBreakdown {
+  if (choice !== correct) return { points: 0, speed: 0, correct: false };
+  const factor = Math.max(0, 1 - elapsedMs / TRIVIA_SPEED_WINDOW_MS);
+  const speed = Math.round(TRIVIA_SPEED * factor);
+  return { points: TRIVIA_BASE + speed, speed, correct: true };
+}
+
+export function triviaReason(breakdown: TriviaBreakdown): string {
+  if (!breakdown.correct) return "wrong answer";
+  return breakdown.speed > 0 ? `right answer · ${breakdown.speed} for speed` : "right answer";
+}
+
+export function addTrivia(score: Score, breakdown: TriviaBreakdown): Score {
+  return { ...score, points: score.points + breakdown.points };
 }
